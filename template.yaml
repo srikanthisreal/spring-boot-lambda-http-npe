@@ -1,0 +1,135 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Spring Boot Lambda HTTP endpoint that intentionally generates NullPointerException logs for DevOps Agent testing.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: spring-boot-lambda-http-npe
+    Description: Prefix for AWS resources.
+
+  JarS3Bucket:
+    Type: String
+    Description: S3 bucket where the built Lambda JAR is uploaded.
+
+  JarS3Key:
+    Type: String
+    Default: spring-boot-lambda-http-npe-1.0.0.jar
+    Description: S3 key of the built Lambda JAR.
+
+  FunctionUrlAuthType:
+    Type: String
+    Default: NONE
+    AllowedValues:
+      - NONE
+      - AWS_IAM
+    Description: NONE makes the Function URL publicly callable for testing. Use AWS_IAM for secured testing.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: CloudWatch log retention in days.
+
+Conditions:
+  IsPublicFunctionUrl: !Equals [!Ref FunctionUrlAuthType, NONE]
+
+Resources:
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  ApplicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}'
+      RetentionInDays: !Ref LogRetentionDays
+
+  ApplicationFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - ApplicationLogGroup
+    Properties:
+      FunctionName: !Ref ProjectName
+      Runtime: java17
+      Handler: com.example.lambdanpe.StreamLambdaHandler::handleRequest
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref JarS3Bucket
+        S3Key: !Ref JarS3Key
+      MemorySize: 1024
+      Timeout: 30
+      Architectures:
+        - x86_64
+      Environment:
+        Variables:
+          JAVA_TOOL_OPTIONS: '-XX:+TieredCompilation -XX:TieredStopAtLevel=1'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  ApplicationFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref ApplicationFunction
+      AuthType: !Ref FunctionUrlAuthType
+      InvokeMode: BUFFERED
+      Cors:
+        AllowCredentials: false
+        AllowMethods:
+          - GET
+        AllowOrigins:
+          - '*'
+        AllowHeaders:
+          - '*'
+        MaxAge: 300
+
+  PublicFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: IsPublicFunctionUrl
+    Properties:
+      FunctionName: !Ref ApplicationFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+Outputs:
+  FunctionName:
+    Description: Lambda function name.
+    Value: !Ref ApplicationFunction
+
+  FunctionUrl:
+    Description: HTTP endpoint exposed by Lambda Function URL.
+    Value: !GetAtt ApplicationFunctionUrl.FunctionUrl
+
+  HealthUrl:
+    Description: Health endpoint.
+    Value: !Sub '${ApplicationFunctionUrl.FunctionUrl}health'
+
+  TriggerNpeUrl:
+    Description: Endpoint that logs ERROR and throws NullPointerException.
+    Value: !Sub '${ApplicationFunctionUrl.FunctionUrl}trigger-npe'
+
+  ApplicationLogGroupName:
+    Description: Use this value as ExistingApplicationLogGroupName in your DevOps Agent stack.
+    Value: !Sub '/aws/lambda/${ProjectName}'
+
+  TestHealthCommand:
+    Description: Command to test health endpoint.
+    Value: !Sub 'curl ${ApplicationFunctionUrl.FunctionUrl}health'
+
+  TestNpeCommand:
+    Description: Command to trigger NullPointerException.
+    Value: !Sub 'curl ${ApplicationFunctionUrl.FunctionUrl}trigger-npe'
